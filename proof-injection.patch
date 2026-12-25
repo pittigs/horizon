@@ -1,0 +1,72 @@
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index 53638e6e52..772f2af0d2 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -6637,11 +6637,15 @@ impl Renderer {
+         if let Some(quads) = &mut self.quad_cull {
+             quads.remake();
+         }
+-        if let Some(skin) = &mut self.entity_skin {
+-            skin.forget_uploads();
+-        }
+-        if let Some(rt) = &mut self.ray_scene {
+-            rt.forget(&self.device);
++        let fixed = std::env::var_os("PROOF_WITHOUT_FIX").is_none();
++        log::warn!("PROOF: upload_again after the lost frame, with the fix: {fixed}");
++        if fixed {
++            if let Some(skin) = &mut self.entity_skin {
++                skin.forget_uploads();
++            }
++            if let Some(rt) = &mut self.ray_scene {
++                rt.forget(&self.device);
++            }
+         }
+         for section in self.sections.values_mut() {
+             section.sort.forget();
+@@ -13823,6 +13827,31 @@ impl Renderer {
+                 let size = [self.config.width, self.config.height];
+                 Some(copy_frame(&self.device, &mut encoder, &texture, size))
+             });
++        let built = self.ray_scene.as_ref().map_or(0, |rt| rt.proof_builds());
++        let new_models = frame.skin.map_or(0, |s| s.new_model.len());
++        let proof = std::env::var_os("PROOF_LOSE_FRAME").and_then(|file| {
++            let want = std::fs::read_to_string(&file).ok()?;
++            let due = match want.trim() {
++                "models" => new_models > 0,
++                "ray" => built > 0,
++                _ => false,
++            };
++            due.then(|| std::fs::remove_file(&file))
++        });
++        if proof.is_some() {
++            log::warn!("PROOF: dropping this frame's commands ({new_models} new model vertices, {built} ray builds)");
++            if let Some(backstop) = backstop {
++                let _ = backstop.errors();
++            }
++            return self.abandon_frame(frame_targets::Abandoned {
++                encoder: None,
++                copies,
++                surface: surface_frame,
++                generated: fg_frames,
++                screenshot: readback.map(|(request, _)| request),
++                backstop: None,
++            });
++        }
+         if let Some(backstop) = backstop {
+             let (memory, validation) = backstop.errors();
+             if frame_targets::frame_lost(memory, validation) {
+diff --git a/crates/horizon-client-render/src/gfx/rt/scene.rs b/crates/horizon-client-render/src/gfx/rt/scene.rs
+index bc180550d1..9ca501f343 100644
+--- a/crates/horizon-client-render/src/gfx/rt/scene.rs
++++ b/crates/horizon-client-render/src/gfx/rt/scene.rs
+@@ -705,6 +705,10 @@ impl RayScene {
+         self.anchor = None;
+     }
+ 
++    pub(in crate::gfx) fn proof_builds(&self) -> usize {
++        self.to_compact.len()
++    }
++
+     /// A frame starts with nothing recorded, once `forget` has dealt with the last one.
+     pub(in crate::gfx) fn begin_frame(&mut self) {
+         self.recorded = false;
